@@ -278,9 +278,11 @@ samba_packages(){
     *) warn "Установка отменена."; return 1;;
   esac
 }
+samba_config_valid(){ testparm -s >/dev/null; }
+
 samba_check(){
   need testparm || return 1
-  testparm -s >/dev/null || return 1
+  samba_config_valid || return 1
   systemctl is-active --quiet smbd || { warn "Samba не запущена."; return 1; }
   echo "Минимальный протокол:"; testparm -s --parameter-name="server min protocol" 2>/dev/null || true
   echo "Привязка интерфейсов:"; testparm -s --parameter-name="interfaces" 2>/dev/null || true
@@ -288,37 +290,136 @@ samba_check(){
   lpstat -p -a || true
   echo "Используйте только утверждённые ресурсы Samba; настройки сети не изменяются."
 }
+samba_client_ipv4(){
+  local -a octets
+  local octet
+  [[ $1 =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+  IFS=. read -r -a octets <<< "$1"
+  for octet in "${octets[@]}"; do
+    ((octet <= 255)) || return 1
+  done
+  ((octets[0] > 0 && octets[0] != 127 && octets[0] < 224))
+}
+
+write_samba_print_defaults(){
+  local addr=$1 client=$2
+  cat <<EOF
+[global]
+    workgroup = WORKGROUP
+    server role = standalone server
+    interfaces = 127.0.0.1 $addr
+    bind interfaces only = yes
+    hosts allow = 127.0.0.1 $addr $client
+    smb ports = 445
+    server min protocol = SMB2_02
+    load printers = no
+    map to guest = Never
+EOF
+}
+
 samba_share(){
-  local p user resource dir tmp
-  need testparm || return 1; need smbd || return 1
-  p=${1:-}; if [[ -z $p ]]; then p=$(pick) || return 1; fi
+  local p=${1:-} addr=${2:-} user resource dir tmp client service_action=reload
+  local config=/etc/samba/smb.conf stock=/usr/share/samba/smb.conf
+  local initialize=0 create_user=0 was_active=0
+  need testparm && need smbd && need pdbedit || return 1
+  if [[ -z $p ]]; then p=$(pick) || return 1; fi
   valid_queue "$p" || return 1
+  if [[ ! -f $config || -L $config ]]; then
+    warn "Нужен обычный файл конфигурации $config. Проверьте конфигурацию Samba."
+    return 1
+  fi
+  testparm -s "$config" >/dev/null || return 1
+  if cmp -s -- "$config" "$stock"; then
+    if [[ -z $addr ]]; then
+      warn "У Samba штатная конфигурация. Для первой настройки выберите пункт 12."
+      return 1
+    fi
+    initialize=1
+    service_action=restart
+    info "Обнаружена штатная конфигурация Samba. Мастер может настроить доступ к одному принтеру по SMB2."
+    read -rp "Согласованный IPv4 компьютера Windows: " client || return 1
+    if ! samba_client_ipv4 "$client" || [[ $client == "$addr" ]]; then
+      warn "Введите IPv4 компьютера Windows, с которого будут печатать."
+      return 1
+    fi
+  else
+    [[ $(testparm -s --parameter-name="bind interfaces only" "$config" 2>/dev/null) == Yes ]] ||
+      { warn "В $config укажите согласованные interfaces и bind interfaces only = yes."; return 1; }
+    [[ -n $(testparm -s --parameter-name="interfaces" "$config" 2>/dev/null) ]] ||
+      { warn "В $config не указаны согласованные интерфейсы Samba."; return 1; }
+    case "$(testparm -s --parameter-name="server min protocol" "$config" 2>/dev/null)" in
+      SMB2*|SMB3*) ;;
+      *) warn "В $config требуется server min protocol = SMB2_02 или выше."; return 1;;
+    esac
+    [[ $(testparm -s --parameter-name="load printers" "$config" 2>/dev/null) == No ]] ||
+      { warn "В $config требуется load printers = no для публикации одной очереди."; return 1; }
+  fi
+
   read -rp "Утверждённое имя ресурса Samba: " resource || return 1
-  read -rp "Существующий утверждённый пользователь Samba: " user || return 1
-  valid_queue "$resource" && [[ $user =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
-  case "${resource,,}" in global|printers|print\$|homes|ipc\$) warn "Зарезервированное имя"; return 1;; esac
-  getent passwd "$user" >/dev/null || { warn "Локальный пользователь не найден"; return 1; }
-  pdbedit -L -u "$user" >/dev/null 2>&1 || { warn "Учётная запись Samba не найдена"; return 1; }
-  # Не правим глобальные настройки и не публикуем ресурс на неограниченном сервере.
-  [[ $(testparm -s --parameter-name="bind interfaces only" 2>/dev/null | tr "[:upper:]" "[:lower:]") == yes ]] || { warn "Требуется утверждённая привязка Samba к интерфейсам"; return 1; }
-  [[ -n $(testparm -s --parameter-name="interfaces" 2>/dev/null) ]] || return 1
-  case "$(testparm -s --parameter-name="server min protocol" 2>/dev/null)" in SMB2*|SMB3*) ;; *) warn "Требуется SMB2 или выше"; return 1;; esac
-  [[ $(testparm -s --parameter-name="load printers" 2>/dev/null | tr "[:upper:]" "[:lower:]") == no ]] || { warn "Администратор должен отключить автоматическую публикацию всех очередей"; return 1; }
-  if testparm -s --section-name="$resource" >/dev/null 2>&1; then warn "Ресурс уже существует"; return 1; fi
-  [[ -d /var/spool/samba ]] || { warn "Нет утверждённого каталога спулинга /var/spool/samba"; return 1; }
-  confirm_ru "ACL и интерфейсы согласованы. Опубликовать ресурс и перечитать настройки Samba?" || return 1
+  valid_queue "$resource" || { warn "Недопустимое имя ресурса."; return 1; }
+  case "${resource,,}" in global|printers|print\$|homes|ipc\$) warn "Зарезервированное имя."; return 1;; esac
+  if testparm -s --section-name="$resource" "$config" >/dev/null 2>&1; then
+    warn "Ресурс $resource уже существует. Выберите другое имя."
+    return 1
+  fi
+  read -rp "Утверждённое имя локального пользователя для печати: " user || return 1
+  if ! [[ $user =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && $user != root ]] || ! getent passwd "$user" >/dev/null; then
+    warn "Нужна существующая локальная учётная запись пользователя печати."
+    return 1
+  fi
+  if ! pdbedit -L -u "$user" >/dev/null 2>&1; then
+    if ((initialize == 0)); then
+      warn "У пользователя $user нет учётной записи Samba. Администратор может добавить её командой sudo smbpasswd -a $user."
+      return 1
+    fi
+    need smbpasswd || return 1
+    create_user=1
+  fi
+  [[ -d /var/spool/samba ]] || { warn "Нет каталога спулинга Samba /var/spool/samba. Проверьте установку пакета."; return 1; }
+
+  if systemctl is-active --quiet smbd; then
+    was_active=1
+  else
+    service_action=start
+  fi
+  if ((initialize)); then
+    info "Штатный smb.conf будет сохранён в резервную копию. Мастер настроит ресурс $resource для пользователя $user и клиента $client."
+    info "Samba будет принимать SMB2 на адресе $addr. Штатные общие ресурсы заменит одна очередь печати."
+    if ((create_user)); then info "Для $user мастер предложит задать отдельный пароль Samba."; fi
+  fi
+  case $service_action in
+    start) confirm_ru "Опубликовать ресурс и запустить Samba?" || return 1;;
+    restart) confirm_ru "Опубликовать ресурс и перезапустить Samba с этими параметрами?" || return 1;;
+    reload) confirm_ru "Опубликовать ресурс и перечитать настройки работающей Samba?" || return 1;;
+  esac
+
   dir=$(mktemp -d /var/backups/astraprintfix-samba.XXXXXXXX) || return 1
-  cp -a /etc/samba/smb.conf "$dir/" || return 1
+  cp -a -- "$config" "$dir/smb.conf" || return 1
   tmp=$(mktemp /etc/samba/.printfix.XXXXXXXX) || return 1
-  cp -a /etc/samba/smb.conf "$tmp" || { rm -f "$tmp"; return 1; }
+  cp -a -- "$dir/smb.conf" "$tmp" || { rm -f -- "$tmp"; return 1; }
+  if ((initialize)) && ! write_samba_print_defaults "$addr" "$client" > "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
   if ! printf "\n[%s]\n    printable = yes\n    printing = cups\n    printer name = %s\n    path = /var/spool/samba\n    guest ok = no\n    valid users = %s\n    browseable = no\n" "$resource" "$p" "$user" >> "$tmp"; then
     rm -f -- "$tmp"
     return 1
   fi
-  if ! testparm -s "$tmp" >/dev/null; then rm -f "$tmp"; warn "Конфигурация отклонена"; return 1; fi
-  mv -f "$tmp" /etc/samba/smb.conf || { rm -f -- "$tmp"; return 1; }
-  if ! systemctl reload smbd; then
-    if cp -a "$dir/smb.conf" /etc/samba/smb.conf && systemctl reload smbd; then
+  if ! testparm -s "$tmp" >/dev/null; then rm -f -- "$tmp"; warn "Samba отклонила подготовленную конфигурацию."; return 1; fi
+  if ! cmp -s -- "$config" "$dir/smb.conf" || { ((initialize)) && ! cmp -s -- "$config" "$stock"; }; then
+    rm -f -- "$tmp"
+    warn "Конфигурация Samba изменилась во время настройки. Повторите запуск мастера."
+    return 1
+  fi
+  if ((create_user)) && ! smbpasswd -a "$user"; then
+    rm -f -- "$tmp"
+    warn "Не удалось создать учётную запись Samba для $user."
+    return 1
+  fi
+  mv -f -- "$tmp" "$config" || { rm -f -- "$tmp"; return 1; }
+  if ! systemctl "$service_action" smbd || ! systemctl is-active --quiet smbd; then
+    if cp -a -- "$dir/smb.conf" "$config" &&
+      { if ((was_active)); then systemctl "$service_action" smbd; else systemctl stop smbd; fi; }; then
       warn "Публикация не удалась. Прежняя конфигурация Samba восстановлена."
     else
       warn "Не удалось восстановить рабочую конфигурацию Samba. Резервная копия — $dir/smb.conf."
@@ -330,8 +431,7 @@ samba_share(){
   LAST_SAMBA_USER=$user
   [[ -n ${1:-} ]] && return 0
   printf 'Адрес для Windows: \\\\<разрешённый-IP>\\%s\n' "$resource"
-  echo "Скопируйте указанный адрес, заменив <разрешённый-IP> согласованным адресом Astra."
-  echo "Установите совместимый драйвер на Windows. Не включайте SMB1 и гостевой доступ."
+  echo "Замените <разрешённый-IP> согласованным адресом Astra и установите совместимый драйвер на Windows."
 }
 
 printer_status(){
@@ -493,7 +593,7 @@ wizard_queue(){
 setup_thin_client(){
   local p addr
   echo "Настройка принтера для тонкого клиента Windows 7 / ОЭП."
-  echo "Требуются утверждённые настройки сети и существующий пользователь Samba."
+  echo "Подготовьте согласованные IPv4-адреса Astra и ПК Windows, а также имя локального пользователя печати."
   if ! systemctl is-active --quiet cups; then
     confirm_ru "CUPS остановлена. Запустить службу печати?" || return 1
     run_step "Запуск CUPS" systemctl start cups || return 1
@@ -507,15 +607,14 @@ setup_thin_client(){
   need smbd || return 1; need smbclient || return 1; need testparm || return 1
   echo "[2/5] Проверка служб и конфигурации"
   systemctl is-active --quiet cups || { warn "CUPS не запущена. Обратитесь к администратору."; return 1; }
-  systemctl is-active --quiet smbd || { warn "Samba не запущена. Требуется утверждённая конфигурация."; return 1; }
-  run_step "Проверка конфигурации Samba" samba_check || return 1
+  run_step "Чтение конфигурации Samba" samba_config_valid || return 1
   run_step "Состояние выбранного принтера" printer_status "$p" || return 1
   run_step "Подключение выбранной очереди" lpstat -v "$p" || return 1
   if [[ -r /etc/cups/ppd/$p.ppd ]] && command -v cupstestppd >/dev/null; then
     run_step "Проверка драйвера PPD" cupstestppd -q "/etc/cups/ppd/$p.ppd" || return 1
   fi
   echo "[3/5] Публикация выбранного принтера"
-  run_step "Публикация принтера" samba_share "$p" || return 1
+  run_step "Публикация принтера" samba_share "$p" "$addr" || return 1
   echo "[4/5] Настройка повторной печати"
   if confirm_ru "Включить повтор заданий после ошибки? Возможна повторная печать отдельных страниц."; then
     run_step "Настройка повторной печати" configure_for_queue "$p" || return 1
@@ -530,7 +629,7 @@ setup_thin_client(){
 menu_loop(){
   local ch
 while true; do
-  printf "\n========== ASTRA PRINTFIX 3.0 ==========\n\n--- ПОДКЛЮЧЕНИЕ ПРИНТЕРОВ ---\n1) Дать другим компьютерам печатать на моём принтере (CUPS / IPP)\n2) Подключить к этому Linux принтер с компьютера Windows\n3) Подключить к этому Linux принтер с другого Linux\n\n--- ЕСЛИ ПРИНТЕР ПЛОХО РАБОТАЕТ ---\n4) Проверить принтеры, драйверы и службу печати\n5) Настроить повтор печати после ошибки (бумага, замятие и др.)\n6) Включить автоматическую проверку и запуск службы печати\n7) Выключить автоматическую проверку\n8) Посмотреть журнал работы автоматической проверки\n\n--- ДЛЯ ТОНКОГО КЛИЕНТА WINDOWS 7 / ОЭП (SAMBA) ---\n9) Установить Samba, если её ещё нет\n10) Проверить, готова ли Samba к работе\n11) Открыть мой принтер для Windows через Samba\n12) Полная настройка принтера для тонкого клиента Windows 7 (мастер)\n13) Проверить готовность принтеров и служб (отчёт на русском)\n14) Проверить принтер, исправить очередь и отправить пробную страницу\n    Первый запуск: выберите 12.\n    Нужны разрешённый сетевой интерфейс и учётная запись Samba.\n\n0) Выйти из программы\n========================================\n"
+  printf "\n========== ASTRA PRINTFIX 3.0.1 ==========\n\n--- ПОДКЛЮЧЕНИЕ ПРИНТЕРОВ ---\n1) Дать другим компьютерам печатать на моём принтере (CUPS / IPP)\n2) Подключить к этому Linux принтер с компьютера Windows\n3) Подключить к этому Linux принтер с другого Linux\n\n--- ЕСЛИ ПРИНТЕР ПЛОХО РАБОТАЕТ ---\n4) Проверить принтеры, драйверы и службу печати\n5) Настроить повтор печати после ошибки (бумага, замятие и др.)\n6) Включить автоматическую проверку и запуск службы печати\n7) Выключить автоматическую проверку\n8) Посмотреть журнал работы автоматической проверки\n\n--- ДЛЯ ТОНКОГО КЛИЕНТА WINDOWS 7 / ОЭП (SAMBA) ---\n9) Установить Samba, если её ещё нет\n10) Проверить, готова ли Samba к работе\n11) Открыть мой принтер для Windows через Samba\n12) Полная настройка принтера для тонкого клиента Windows 7 (мастер)\n13) Проверить готовность принтеров и служб (отчёт на русском)\n14) Проверить принтер, исправить очередь и отправить пробную страницу\n    Первый запуск: выберите 12.\n    Нужны разрешённый сетевой интерфейс и учётная запись Samba.\n\n0) Выйти из программы\n========================================\n"
   read -rp "Введите номер нужного действия и нажмите Enter: " ch || exit 0
   case "$ch" in
     1) run_step "Настройка общего доступа CUPS" share || true;;

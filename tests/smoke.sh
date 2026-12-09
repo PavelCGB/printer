@@ -155,6 +155,17 @@ install_queue(){ printf 'QUEUE %s %s\n' "$1" "$2"; }
 smb_backend_available(){ return 0; }
 touch "$tmp/samba"
 
+samba_client_ipv4 192.0.2.15 || fail 'обычный IPv4 клиента'
+for invalid in 0.0.0.0 127.0.0.1 192.0.2.256 192.0.2.01 192.0.2.0/24 224.0.0.1; do
+  if samba_client_ipv4 "$invalid"; then fail "неподходящий адрес клиента: $invalid"; fi
+done
+write_samba_print_defaults 192.0.2.10 192.0.2.15 > "$tmp/out"
+match 'interfaces = 127.0.0.1 192.0.2.10'
+match 'hosts allow = 127.0.0.1 192.0.2.10 192.0.2.15'
+match 'server min protocol = SMB2_02'
+match 'load printers = no'
+passed 'Штатная Samba ограничена согласованным интерфейсом и клиентом'
+
 queue_state=missing wizard_queue <<< $'да\nUsbQueue' >"$tmp/out" 2>&1 || fail 'новая USB-очередь'
 match 'QUEUE UsbQueue usb://HP/Test'
 grep -qx 'UsbQueue' "$tmp/out" || fail 'имя новой USB-очереди'
@@ -182,7 +193,7 @@ match 'имя пользователя Samba printuser'
 match 'Доступ и физическая печать с Windows пока не подтверждены'
 menu $'13\n\n0' 'Проверка готовности: выполнено'
 menu $'14\nнет\n\n0' 'Диагностика и восстановление принтера: выполнено'
-menu '0' 'ASTRA PRINTFIX 3.0'
+menu '0' 'ASTRA PRINTFIX 3.0.1'
 passed 'Все 15 пунктов меню с подменой системных команд'
 
 printf '%s групп проверок пройдено.\n' "$pass"
