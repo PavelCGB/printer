@@ -1,5 +1,4 @@
-﻿#Requires -RunAsAdministrator
-# Общий принтер: Windows <-> Windows и Windows <-> Astra Linux.
+﻿# Общий принтер: Windows <-> Windows и Windows <-> Astra Linux.
 # Запуск: printer.bat (сам попросит права администратора).
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -9,8 +8,25 @@ $shareUser = 'printer'
 $defLogin = 'User'
 $defPass = '1'
 
-if (-not (Get-Command Get-Printer -ErrorAction SilentlyContinue)) {
-    throw 'Нужны Windows 8 / 10 / 11: в Windows 7 нет командлетов печати. Подключите принтер вручную через "Устройства и принтеры".'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Запустите printer.bat от администратора.' }
+$legacy = -not (Get-Command Get-Printer -ErrorAction SilentlyContinue)
+if ($legacy) {
+    Write-Host 'Режим совместимости Windows 7 / PowerShell 2.0' -ForegroundColor Cyan
+    function Get-Printer {
+        param([string]$Name)
+        Get-WmiObject Win32_Printer | Where-Object { -not $Name -or $_.Name -eq $Name } | ForEach-Object {
+            $p = $_
+            $type = 'Local'
+            if ($p.Network -and -not $p.Local) { $type = 'Connection' }
+            $p | Add-Member NoteProperty Type $type -PassThru
+        }
+    }
+    function Add-Printer {
+        param([string]$ConnectionName)
+        & rundll32.exe printui.dll,PrintUIEntry /in /n "$ConnectionName"
+    }
 }
 
 function Choose($title, $items) {
@@ -67,6 +83,7 @@ function LocalPrinters {
 
 # ======================= 1. ОТКРЫТЬ ПРИНТЕР ЭТОГО КОМПЬЮТЕРА =======================
 function Share {
+    if ($legacy) { Start-Process control.exe -ArgumentList 'printers'; Write-Host 'Windows 7: откройте свойства принтера, вкладку Доступ. Используйте существующую разрешённую учётную запись.'; return }
     $printer = Choose 'Какой принтер этого компьютера открыть для сети?' (LocalPrinters)
 
     # В имени общего доступа — только латиница: Linux подставляет его в адрес smb://
@@ -171,6 +188,29 @@ function ConnectFromLinux {
         throw "Нет связи с ${ip}:9100. На Linux сначала запустите printer.sh -> пункт 1 (открыть доступ)."
     }
 
+    if ($legacy) {
+        $drv = @(Get-WmiObject Win32_PrinterDriver | Where-Object { $_.Name -match '^MS Publisher Imagesetter,' })
+        if ($drv.Count -eq 0) { Start-Process rundll32.exe -ArgumentList 'printui.dll,PrintUIEntry /il'; Write-Host "Установите драйвер PostScript MS Publisher Imagesetter и стандартный TCP/IP порт $ip (RAW 9100), затем повторите."; return }
+        $port = "Linux_$ip"
+        $name = "Принтер Linux ($ip)"
+        if (-not (Get-WmiObject Win32_TCPIPPrinterPort | Where-Object { $_.Name -eq $port })) {
+            $p = ([wmiclass]'Win32_TCPIPPrinterPort').CreateInstance()
+            $p.Name = $port; $p.HostAddress = $ip; $p.Protocol = 1; $p.PortNumber = 9100; $p.SNMPEnabled = $false
+            $p.Put() | Out-Null
+        }
+        $printer = Get-WmiObject Win32_Printer | Where-Object { $_.Name -eq $name }
+        if (-not $printer) {
+            $p = ([wmiclass]'Win32_Printer').CreateInstance()
+            $p.Name = $name; $p.DriverName = 'MS Publisher Imagesetter'; $p.PortName = $port; $p.Local = $true
+            $p.Put() | Out-Null
+        }
+        $printer = Get-WmiObject Win32_Printer | Where-Object { $_.Name -eq $name }
+        if (-not $printer) { throw 'Принтер не найден после установки.' }
+        Write-Host "Принтер подключён: $name" -ForegroundColor Green
+        if (Yes 'Напечатать тестовую страницу?') { $result = $printer.PrintTestPage(); if ($result.ReturnValue -ne 0) { throw "Ошибка печати: $($result.ReturnValue)" } }
+        return
+    }
+
     # Linux сам переводит PostScript в язык своего принтера, драйвер конкретной модели тут не нужен
     $drv = $null
     foreach ($d in @('Microsoft PS Class Driver', 'MS Publisher Imagesetter')) {
@@ -202,7 +242,7 @@ function DetectShare([string]$target) {
     $visiting = "\\$target\Users\Public\printer-share.txt"
     try {
         if (Test-Path $visiting) {
-            $m = [regex]::Match((Get-Content $visiting -Raw -ErrorAction Stop), '(?m)^SHARE=(.+)$')
+            $m = [regex]::Match(((Get-Content $visiting -ErrorAction Stop) -join "`n"), '(?m)^SHARE=(.+)$')
             if ($m.Success) { return $m.Groups[1].Value.Trim() }
         }
     } catch { }
@@ -214,7 +254,7 @@ function DetectShare([string]$target) {
         if (-not $out.Trim()) { Start-Sleep -Seconds 2 }
     }
     $rows = @([regex]::Matches($out, '(?m)^[ \t]*(\S+)[ \t]+(\S+)(?:[ \t]|$)') |
-             ForEach-Object { [pscustomobject]@{ Name = $_.Groups[1].Value; Kind = $_.Groups[2].Value } } |
+             ForEach-Object { New-Object PSObject -Property @{ Name = $_.Groups[1].Value; Kind = $_.Groups[2].Value } } |
              Where-Object { $_.Name -notmatch '^-+$' -and $_.Name -notmatch '^(Share|Имя|Общие|Общий|Ресурс|Ресурсы)$' -and $_.Kind -notmatch '^(name|имя|тип)$' })
     $printers = @($rows | Where-Object { $printTypes -contains $_.Kind } | ForEach-Object { $_.Name })
     if ($printers.Count -eq 1) { return $printers[0] }
