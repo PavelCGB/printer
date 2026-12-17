@@ -47,6 +47,9 @@ share(){
 install_queue(){
   local p=$1 uri=$2 model d; valid_queue "$p" || { warn "Недопустимое имя очереди"; return 1; }
   local -a options=(-p "$p" -E -v "$uri" -o printer-is-shared=false -o printer-error-policy=retry-job)
+  if [[ $uri == smb://* ]]; then
+    options+=(-o auth-info-required=username,password)
+  fi
   if lpstat -p "$p" >/dev/null 2>&1; then warn "Очередь уже существует; не перезаписываю."; return 1; fi
   backup || return 1
   if [[ $uri == ipp://* ]] && lpadmin "${options[@]}" -m everywhere 2>/dev/null; then :
@@ -68,7 +71,9 @@ connect_windows(){
   [[ $host =~ ^[A-Za-z0-9.-]+$ && $s =~ ^[A-Za-z0-9_.-]+$ ]] || return 1
   smb_backend_available || { warn "Не найден SMB-модуль CUPS. Проверьте согласованный пакет smbclient."; return 1; }
   echo "Используйте утверждённую аутентификацию; пароль в URI не сохраняется."
-  install_queue "$p" "smb://$host/$s"
+  install_queue "$p" "smb://$host/$s" || return 1
+  echo "При первой печати откройте монитор печати и введите разрешённые учётные данные Windows."
+  echo "Пароль не записывается в URI. При необходимости используйте защищённое хранилище рабочего стола."
 }
 connect_linux(){
   local host p q; read -rp "Разрешённый сервер Linux (IP или DNS): " host || return 1
